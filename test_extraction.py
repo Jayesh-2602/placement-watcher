@@ -19,6 +19,20 @@ if sys.platform == "win32":
     sys.stdout = io.TextIOWrapper(sys.stdout.buffer, encoding="utf-8", errors="replace")
     sys.stderr = io.TextIOWrapper(sys.stderr.buffer, encoding="utf-8", errors="replace")
 
+# Set safe dummy env vars before importing watch/watch_gha so tests never require .env
+for _env_key, _env_val in {
+    "PORTAL_MESSAGES_URL": "https://campus.placements.iitb.ac.in/blog/placement/",
+    "TELEGRAM_BOT_TOKEN": "test-token",
+    "TELEGRAM_CHAT_ID": "123456",
+    "SMTP_USERNAME": "test@example.com",
+    "SMTP_PASSWORD": "test-password",
+    "EMAIL_RECIPIENTS": "test@example.com",
+}.items():
+    os.environ.setdefault(_env_key, _env_val)
+
+import watch  # noqa: E402
+import watch_gha  # noqa: E402
+
 # ─── Sample HTML ──────────────────────────────────────────────────────────────
 # This is a realistic sample page with multiple message formats.
 # ⚠️  Replace this with your actual portal HTML once you have it.
@@ -365,6 +379,201 @@ def test_uid_stability():
     return True
 
 
+def test_detail_link_extraction_and_formatting():
+    """Test real watch/watch_gha detail-page enrichment, link extraction, and no-link safety."""
+    print()
+    print("=" * 60)
+    print("  TEST: Detail-Page Link Extraction & Formatting")
+    print("=" * 60)
+
+    # 1. Notice WITH a link inside the detail page (HTML parsing + Telegram/Email formatting)
+    for mod_name, mod in [("watch", watch), ("watch_gha", watch_gha)]:
+        msg_with_link = mod.Message(
+            uid="u1",
+            title="Outcome Labs | Interview Shortlist",
+            date="NOVEMBER 28, 2026 AT 2:15 AM",
+            link="https://campus.placements.iitb.ac.in/blog/placement/outcome-labs/",
+            body="The following students have been shortlisted... Shortlist Link",
+            body_html=(
+                '<p>The following students have been <strong>shortlisted</strong> and '
+                '<strong>waitlisted</strong> for the interview for the following job role:</p>'
+                '<p><strong>Job Code 1</strong>: AI/ML Developer</p>'
+                '<p><a href="https://docs.google.com/spreadsheets/d/abc123">Shortlist Link</a></p>'
+                '<p><a href="/uploads/schedule.pdf">Interview Schedule</a></p>'
+                '<p><a href="javascript:void(0)">Ignore JS</a> <a href="#top">Ignore Anchor</a></p>'
+            ),
+        )
+
+        sent_tg = []
+        sent_email = []
+        orig_tg = mod._send_telegram
+        orig_email = mod._send_email
+        mod._send_telegram = lambda text, fallback_plain="": (sent_tg.append((text, fallback_plain)), True)[1]
+        mod._send_email = lambda subj, html: (sent_email.append((subj, html)), True)[1]
+        try:
+            ok = mod._notify_new_message(msg_with_link)
+        finally:
+            mod._send_telegram = orig_tg
+            mod._send_email = orig_email
+
+        assert ok, f"{mod_name}: _notify_new_message should succeed"
+        tg_text, tg_plain = sent_tg[0]
+        _, email_html = sent_email[0]
+
+        assert '<a href="https://docs.google.com/spreadsheets/d/abc123">Shortlist Link</a>' in tg_text
+        assert "https://campus.placements.iitb.ac.in/uploads/schedule.pdf" in tg_text
+        assert "Links in Notice:" in tg_text
+        assert "javascript:" not in tg_text
+        assert "#top" not in tg_text
+        assert "Open on Portal" in tg_text
+        assert "https://docs.google.com/spreadsheets/d/abc123" in tg_plain
+        assert '<a href="https://docs.google.com/spreadsheets/d/abc123">Shortlist Link</a>' in email_html
+        print(f"  ✅ {mod_name}: link extraction + relative URL + JS/anchor filtering OK")
+
+        # 2. Notice WITH NO links inside the detail page (must NOT error or add Links block)
+        msg_no_link = mod.Message(
+            uid="u2",
+            title="General Placement Update",
+            date="NOVEMBER 28, 2026 AT 3:00 PM",
+            link="https://campus.placements.iitb.ac.in/blog/placement/general-update/",
+            body="Please report to LHC 101 at 5 PM.",
+            body_html="<p>Please report to <strong>LHC 101</strong> at 5 PM.</p>",
+        )
+        sent_tg.clear()
+        sent_email.clear()
+        mod._send_telegram = lambda text, fallback_plain="": (sent_tg.append((text, fallback_plain)), True)[1]
+        mod._send_email = lambda subj, html: (sent_email.append((subj, html)), True)[1]
+        try:
+            ok_no_link = mod._notify_new_message(msg_no_link)
+        finally:
+            mod._send_telegram = orig_tg
+            mod._send_email = orig_email
+
+        assert ok_no_link, f"{mod_name}: no-link notice should succeed"
+        tg_no_link = sent_tg[0][0]
+        email_no_link = sent_email[0][1]
+        assert "Links in Notice:" not in tg_no_link
+        assert "Links in Notice:" not in email_no_link
+        assert "<b>LHC 101</b>" in tg_no_link
+        assert "Open on Portal" in tg_no_link
+        print(f"  ✅ {mod_name}: no-link notice handled cleanly without errors")
+
+        # 3. Long notice truncation preserves valid HTML & keeps extracted links intact
+        long_para = "<p>" + ("Student Roll No 23B0001. " * 250) + "</p>"
+        msg_long = mod.Message(
+            uid="u3",
+            title="Long Shortlist Notice",
+            date="NOVEMBER 28, 2026 AT 4:00 PM",
+            link="https://campus.placements.iitb.ac.in/blog/placement/long-notice/",
+            body="long text",
+            body_html=long_para + '<p><a href="https://example.com/final-list">Shortlist Link</a></p>',
+        )
+        sent_tg.clear()
+        mod._send_telegram = lambda text, fallback_plain="": (sent_tg.append((text, fallback_plain)), True)[1]
+        mod._send_email = lambda subj, html: True
+        try:
+            mod._notify_new_message(msg_long)
+        finally:
+            mod._send_telegram = orig_tg
+            mod._send_email = orig_email
+
+        tg_long = sent_tg[0][0]
+        assert len(tg_long) <= 4096, f"Telegram message exceeded 4096 chars: {len(tg_long)}"
+        assert "... <i>(truncated)</i>" in tg_long
+        assert "https://example.com/final-list" in tg_long
+        print(f"  ✅ {mod_name}: long notice truncated safely ({len(tg_long)} chars) with links preserved")
+
+    # 4. End-to-end Playwright test: listing excerpt (no link) -> detail page (has link)
+    try:
+        from playwright.sync_api import sync_playwright
+    except ImportError:
+        print("  ⚠️  Playwright not installed — skipping browser detail-page test.")
+        return True
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        tmp = Path(tmpdir)
+        detail_with_link = tmp / "post1.html"
+        detail_without_link = tmp / "post2.html"
+        index_html = tmp / "index.html"
+
+        detail_with_link.write_text(
+            """<!DOCTYPE html><html><body>
+            <article>
+              <header class="entry-header">
+                <h1 class="entry-title"><a href="post1.html">Outcome Labs | Interview Shortlist</a></h1>
+              </header>
+              <div class="entry-content">
+                <p>The following students have been <strong>shortlisted</strong>:</p>
+                <p><a href="https://docs.google.com/spreadsheets/d/shortlist99">Shortlist Link</a></p>
+              </div>
+            </article>
+            </body></html>""",
+            encoding="utf-8",
+        )
+        detail_without_link.write_text(
+            """<!DOCTYPE html><html><body>
+            <article>
+              <div class="entry-content">
+                <p>Orientation session will be held tomorrow at 10 AM.</p>
+              </div>
+            </article>
+            </body></html>""",
+            encoding="utf-8",
+        )
+        index_html.write_text(
+            f"""<!DOCTYPE html><html><body>
+            <article class="post">
+              <h2 class="entry-title"><a href="{detail_with_link.as_uri()}">Outcome Labs | Interview Shortlist</a></h2>
+              <time class="entry-date">NOVEMBER 28, 2026 AT 2:15 AM</time>
+              <div class="entry-summary"><p>The following students have been shortlisted: Shortlist Link</p></div>
+            </article>
+            <article class="post">
+              <h2 class="entry-title"><a href="{detail_without_link.as_uri()}">Orientation Update</a></h2>
+              <time class="entry-date">NOVEMBER 28, 2026 AT 3:00 AM</time>
+              <div class="entry-summary"><p>Orientation session will be held tomorrow at 10 AM.</p></div>
+            </article>
+            <article class="post">
+              <h2 class="entry-title"><a href="{(tmp / 'missing.html').as_uri()}">Missing Detail Page</a></h2>
+              <time class="entry-date">NOVEMBER 28, 2026 AT 4:00 AM</time>
+              <div class="entry-summary"><p>Fallback listing excerpt text.</p></div>
+            </article>
+            </body></html>""",
+            encoding="utf-8",
+        )
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            context = browser.new_context()
+            page = context.new_page()
+            page.goto(index_html.as_uri())
+            msgs = watch._extract_messages(page)
+            assert len(msgs) == 3, f"Expected 3 messages, got {len(msgs)}"
+
+            # Before enrichment: listing excerpt has no href for Shortlist Link
+            _, pre_links = watch._parse_body_segments(msgs[0])
+            assert pre_links == [], f"Expected 0 links on listing excerpt, got {pre_links}"
+
+            # Enrich all 3 from detail pages (note: file:// URLs don't have '/blog', so _detect_session_expiry won't trigger)
+            for m in msgs:
+                watch._enrich_message_from_detail(context, m)
+
+            _, links0 = watch._parse_body_segments(msgs[0])
+            assert links0 == [("Shortlist Link", "https://docs.google.com/spreadsheets/d/shortlist99")], links0
+            print("  ✅ Playwright detail fetch extracted 'Shortlist Link' from post1")
+
+            _, links1 = watch._parse_body_segments(msgs[1])
+            assert links1 == [], f"Expected 0 links on post2, got {links1}"
+            assert "Orientation session" in msgs[1].body
+            print("  ✅ Playwright detail fetch handled no-link post2 cleanly")
+
+            assert "Fallback listing excerpt text." in msgs[2].body
+            print("  ✅ Playwright detail fetch gracefully fell back when detail page failed")
+
+            browser.close()
+
+    return True
+
+
 if __name__ == "__main__":
     print()
     results = []
@@ -373,6 +582,7 @@ if __name__ == "__main__":
     results.append(("Notification Formatting", test_notification_formatting()))
     results.append(("Database Logic", test_database_logic()))
     results.append(("Extraction (Playwright)", test_extraction_with_playwright()))
+    results.append(("Detail Link Extraction", test_detail_link_extraction_and_formatting()))
 
     print()
     print("=" * 60)
