@@ -69,6 +69,8 @@ SMTP_USERNAME = _env("SMTP_USERNAME", required=False)
 SMTP_PASSWORD = _env("SMTP_PASSWORD", required=False)
 EMAIL_RECIPIENTS = [r.strip() for r in _env("EMAIL_RECIPIENTS", required=False).split(",") if r.strip()]
 HEALTHCHECK_URL = _env("HEALTHCHECK_PING_URL", required=False)
+POLL_INTERVAL = max(30, int(_env("POLL_INTERVAL_SECONDS", required=False, default="90")))
+LOOP_DURATION = max(0, int(_env("LOOP_DURATION_SECONDS", required=False, default="0")))
 
 # ─── CSS Selectors ────────────────────────────────────────────────────────────
 # ADJUST THESE to match your portal's actual HTML structure.
@@ -640,6 +642,92 @@ def _restore_session() -> None:
         sys.exit(1)
 
 
+def _run_single_cycle(context: BrowserContext, conn: sqlite3.Connection) -> bool:
+    """
+    Run one poll-extract-notify cycle.
+    Returns True if polling may continue, or False on a fatal alert condition
+    (session expired or structure change) so the runner doesn't spam alerts.
+    """
+    page = context.new_page()
+    try:
+        logger.info("Navigating to %s", PORTAL_URL)
+        page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60_000)
+        page.wait_for_timeout(3000)
+
+        # If redirected away or session cookie expired, attempt seamless SSO re-authentication
+        if _detect_session_expiry(page):
+            logger.info("Session redirected to %s. Attempting silent SSO re-authentication...", page.url)
+            auth_url = "https://campus.placements.iitb.ac.in/blog/placement/authplacement/"
+            page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
+            page.wait_for_timeout(4000)
+            logger.info("After silent re-auth attempt, URL is: %s", page.url)
+
+        # Check again if session is truly expired (e.g., SSO credentials themselves expired)
+        if _detect_session_expiry(page):
+            logger.error("Session expired! URL: %s", page.url)
+            _notify_alert(
+                "Session expired -- the watcher was redirected to the login page.\n"
+                "Re-run login_once.py on your laptop, then update the STATE_JSON_B64 GitHub secret."
+            )
+            _ping_healthcheck_fail()
+            return False
+
+        # Extract
+        messages = _extract_messages(page)
+        logger.info("Extracted %d message(s).", len(messages))
+
+        # Structure change
+        prev_count = _seen_count(conn)
+        if len(messages) == 0 and prev_count > 0:
+            logger.error("Page structure change: 0 found, DB has %d.", prev_count)
+            _notify_alert(
+                f"Page structure change: found 0 messages but DB has {prev_count}.\n"
+                "Check CSS selectors in watch_gha.py."
+            )
+            _ping_healthcheck_fail()
+            return False
+
+        # First run seed
+        if _is_first_run(conn):
+            logger.info("First run: seeding %d messages (no notifications).", len(messages))
+            for msg in messages:
+                _mark_seen(conn, msg)
+            _mark_seeded(conn)
+            _ping_healthcheck()
+            return True
+
+        # New messages
+        new_messages = [m for m in messages if not _is_seen(conn, m.uid)]
+        if not new_messages:
+            logger.info("No new messages.")
+            _ping_healthcheck()
+            return True
+
+        logger.info("Found %d NEW message(s)!", len(new_messages))
+        for msg in new_messages:
+            logger.info("  New: %s | %s | %s", msg.date, msg.title, msg.link)
+            _enrich_message_from_detail(context, msg)
+            if _notify_new_message(msg):
+                _mark_seen(conn, msg)
+                logger.info("  Marked seen: %s", msg.uid[:12])
+            else:
+                logger.error("  BOTH channels failed for '%s', will retry next run.", msg.title)
+
+        _ping_healthcheck()
+        return True
+
+    except PlaywrightError:
+        logger.exception("Playwright error")
+        _ping_healthcheck_fail()
+        return True
+    except Exception:
+        logger.exception("Unexpected error")
+        _ping_healthcheck_fail()
+        return True
+    finally:
+        page.close()
+
+
 # ─── Main ─────────────────────────────────────────────────────────────────────
 def main() -> None:
     _restore_session()
@@ -650,87 +738,27 @@ def main() -> None:
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=True)
         context = browser.new_context(storage_state=str(STATE_FILE))
-
-        page = context.new_page()
         try:
-            logger.info("Navigating to %s", PORTAL_URL)
-            page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60_000)
-            page.wait_for_timeout(3000)
-
-            # If redirected away or session cookie expired, attempt seamless SSO re-authentication
-            if _detect_session_expiry(page):
-                logger.info("Session redirected to %s. Attempting silent SSO re-authentication...", page.url)
-                auth_url = "https://campus.placements.iitb.ac.in/blog/placement/authplacement/"
-                page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
-                page.wait_for_timeout(4000)
-                logger.info("After silent re-auth attempt, URL is: %s", page.url)
-
-            # Check again if session is truly expired (e.g., SSO credentials themselves expired)
-            if _detect_session_expiry(page):
-                logger.error("Session expired! URL: %s", page.url)
-                _notify_alert(
-                    "Session expired -- the watcher was redirected to the login page.\n"
-                    "Re-run login_once.py on your laptop, then update the STATE_JSON_B64 GitHub secret."
-                )
-                _ping_healthcheck_fail()
-                return
-
-            # Extract
-            messages = _extract_messages(page)
-            logger.info("Extracted %d message(s).", len(messages))
-
-            # Structure change
-            prev_count = _seen_count(conn)
-            if len(messages) == 0 and prev_count > 0:
-                logger.error("Page structure change: 0 found, DB has %d.", prev_count)
-                _notify_alert(
-                    f"Page structure change: found 0 messages but DB has {prev_count}.\n"
-                    "Check CSS selectors in watch_gha.py."
-                )
-                _ping_healthcheck_fail()
-                return
-
-            # First run seed
-            if _is_first_run(conn):
-                logger.info("First run: seeding %d messages (no notifications).", len(messages))
-                for msg in messages:
-                    _mark_seen(conn, msg)
-                _mark_seeded(conn)
-                _ping_healthcheck()
-                return
-
-            # New messages
-            new_messages = [m for m in messages if not _is_seen(conn, m.uid)]
-            if not new_messages:
-                logger.info("No new messages.")
-                _ping_healthcheck()
-                return
-
-            logger.info("Found %d NEW message(s)!", len(new_messages))
-            for msg in new_messages:
-                logger.info("  New: %s | %s | %s", msg.date, msg.title, msg.link)
-                _enrich_message_from_detail(context, msg)
-                if _notify_new_message(msg):
-                    _mark_seen(conn, msg)
-                    logger.info("  Marked seen: %s", msg.uid[:12])
-                else:
-                    logger.error("  BOTH channels failed for '%s', will retry next run.", msg.title)
-
-            _ping_healthcheck()
-
-        except PlaywrightError as e:
-            logger.exception("Playwright error")
-            _ping_healthcheck_fail()
-        except Exception:
-            logger.exception("Unexpected error")
-            _ping_healthcheck_fail()
+            deadline = time.monotonic() + LOOP_DURATION if LOOP_DURATION > 0 else 0.0
+            cycle = 0
+            while True:
+                cycle += 1
+                logger.info("--- Cycle %d ---", cycle)
+                should_continue = _run_single_cycle(context, conn)
+                if not should_continue or LOOP_DURATION <= 0:
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining < POLL_INTERVAL:
+                    logger.info("Loop budget nearly reached (%.0fs left); exiting cleanly.", max(0.0, remaining))
+                    break
+                logger.info("Sleeping %ds until next cycle...", POLL_INTERVAL)
+                time.sleep(POLL_INTERVAL)
         finally:
-            page.close()
             context.close()
             browser.close()
             conn.close()
 
-    logger.info("Cycle complete.")
+    logger.info("Run complete.")
 
 
 if __name__ == "__main__":

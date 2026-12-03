@@ -2,15 +2,20 @@ name: Placement Watcher
 
 on:
   schedule:
-    # Runs every 15 minutes
-    - cron: '*/15 * * * *'
+    # Triggers every 10 minutes; each run loops every 90s for ~8 minutes
+    - cron: '*/10 * * * *'
   workflow_dispatch:
     # Allows manual trigger from GitHub UI
+
+# Prevent overlapping runs so seen_messages.db cache is always saved before the next run starts
+concurrency:
+  group: placement-watcher
+  cancel-in-progress: false
 
 jobs:
   check-portal:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15
 
     steps:
       - name: Checkout repository
@@ -54,4 +59,6 @@ jobs:
           EMAIL_RECIPIENTS: ${{ secrets.EMAIL_RECIPIENTS }}
           HEALTHCHECK_PING_URL: ${{ secrets.HEALTHCHECK_PING_URL }}
           STATE_JSON_B64: ${{ secrets.STATE_JSON_B64 }}
+          POLL_INTERVAL_SECONDS: '90'
+          LOOP_DURATION_SECONDS: '480'
         run: python watch_gha.py
