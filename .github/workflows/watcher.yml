@@ -57,6 +57,6 @@ jobs:
           EMAIL_RECIPIENTS: ${{ secrets.EMAIL_RECIPIENTS }}
           HEALTHCHECK_PING_URL: ${{ secrets.HEALTHCHECK_PING_URL }}
           STATE_JSON_B64: ${{ secrets.STATE_JSON_B64 }}
-          POLL_INTERVAL_SECONDS: '90'
+          POLL_INTERVAL_SECONDS: '120'
           LOOP_DURATION_SECONDS: '1620'
         run: python watch_gha.py

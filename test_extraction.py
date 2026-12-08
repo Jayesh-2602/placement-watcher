@@ -574,6 +574,108 @@ def test_detail_link_extraction_and_formatting():
     return True
 
 
+def test_transient_glitch_and_alert_guards():
+    """Verify transient 429/5xx, single 0-message blips, and in-page login detection."""
+    print()
+    print("=" * 60)
+    print("  TEST: Transient Glitch & False-Alarm Guards")
+    print("=" * 60)
+
+    class _FakePage:
+        def __init__(self, url="https://campus.placements.iitb.ac.in/blog/placement/", title="Placement Blog"):
+            self.url = url
+            self._title = title
+            self.closed = False
+
+        def title(self):
+            return self._title
+
+        def close(self):
+            self.closed = True
+
+    class _FakeContext:
+        def new_page(self):
+            return _FakePage()
+
+    with tempfile.NamedTemporaryFile(suffix=".db", delete=False) as f:
+        db_path = f.name
+
+    try:
+        conn = sqlite3.connect(db_path)
+        watch_gha._init_db(conn)
+        watch_gha._mark_seen(
+            conn,
+            watch_gha.Message(uid="existing1", title="Old Notice", date="01 Dec", link="https://example.com/1", body="hi"),
+        )
+        watch_gha._mark_seeded(conn)
+
+        alerts = []
+        orig_load = watch_gha._load_portal_messages
+        orig_alert = watch_gha._notify_alert
+        orig_hc_fail = watch_gha._ping_healthcheck_fail
+        watch_gha._notify_alert = lambda txt: alerts.append(txt)
+        watch_gha._ping_healthcheck_fail = lambda: None
+
+        try:
+            health_state = {"zero_streak": 0, "session_streak": 0}
+            ctx = _FakeContext()
+
+            # 1. Transient HTTP 429 rate-limit -> NO alert, keep looping (returns True)
+            watch_gha._load_portal_messages = lambda page: ([], 429, False)
+            cont = watch_gha._run_single_cycle(ctx, conn, health_state=health_state, confirm_threshold=2)
+            assert cont is True and len(alerts) == 0, f"HTTP 429 should not alert: {alerts}"
+            print("  ✅ Transient HTTP 429 suppressed without alert")
+
+            # 2. Single 0-message cycle -> NO alert yet, keep looping
+            watch_gha._load_portal_messages = lambda page: ([], 200, False)
+            cont = watch_gha._run_single_cycle(ctx, conn, health_state=health_state, confirm_threshold=2)
+            assert cont is True and len(alerts) == 0, f"Single 0-message blip should not alert: {alerts}"
+            print("  ✅ Single 0-message blip tolerated (confirm_threshold=2)")
+
+            # 3. Valid recovery cycle -> resets zero_streak back to 0
+            watch_gha._load_portal_messages = lambda page: (
+                [watch_gha.Message(uid="existing1", title="Old Notice", date="01 Dec", link="https://example.com/1", body="hi")],
+                200,
+                False,
+            )
+            cont = watch_gha._run_single_cycle(ctx, conn, health_state=health_state, confirm_threshold=2)
+            assert cont is True and health_state["zero_streak"] == 0
+            print("  ✅ Recovery cycle reset zero_streak cleanly")
+
+            # 4. Two consecutive 0-message cycles -> alerts ONCE with diagnostics and stops loop
+            watch_gha._load_portal_messages = lambda page: ([], 200, False)
+            cont1 = watch_gha._run_single_cycle(ctx, conn, health_state=health_state, confirm_threshold=2)
+            cont2 = watch_gha._run_single_cycle(ctx, conn, health_state=health_state, confirm_threshold=2)
+            assert cont1 is True and cont2 is False
+            assert len(alerts) == 1
+            assert "HTTP: 200" in alerts[0] and "Title: Placement Blog" in alerts[0]
+            print("  ✅ 2 consecutive 0-message cycles alerted once with HTTP/URL/Title diagnostics")
+        finally:
+            watch_gha._load_portal_messages = orig_load
+            watch_gha._notify_alert = orig_alert
+            watch_gha._ping_healthcheck_fail = orig_hc_fail
+            conn.close()
+    finally:
+        os.unlink(db_path)
+
+    # 5. In-page login form detection with Playwright
+    try:
+        from playwright.sync_api import sync_playwright
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            page = browser.new_page()
+            page.set_content("<html><head><title>Portal</title></head><body><form><input type='password'></form></body></html>")
+            assert watch_gha._has_login_form(page) is True
+            page.set_content("<html><head><title>Notices</title></head><body><article><p>Please login to register.</p></article></body></html>")
+            assert watch_gha._has_login_form(page) is False
+            browser.close()
+            print("  ✅ In-page login form detection accurate (no false positive on notice text)")
+    except ImportError:
+        print("  ⚠️  Playwright not installed — skipped _has_login_form browser check.")
+
+    return True
+
+
 if __name__ == "__main__":
     print()
     results = []
@@ -583,6 +685,7 @@ if __name__ == "__main__":
     results.append(("Database Logic", test_database_logic()))
     results.append(("Extraction (Playwright)", test_extraction_with_playwright()))
     results.append(("Detail Link Extraction", test_detail_link_extraction_and_formatting()))
+    results.append(("Transient Glitch Guards", test_transient_glitch_and_alert_guards()))
 
     print()
     print("=" * 60)

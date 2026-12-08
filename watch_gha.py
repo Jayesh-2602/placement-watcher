@@ -194,6 +194,33 @@ def _detect_session_expiry(page: Page, expected_url: str = "") -> bool:
     return False
 
 
+def _has_login_form(page: Page) -> bool:
+    """Detect an in-page login prompt even if the URL stays under /blog."""
+    try:
+        if page.query_selector("input[type='password'], form[action*='login'], form[action*='sso'], form#loginForm"):
+            return True
+        title = (page.title() or "").lower()
+        return any(tok in title for tok in ("sign in", "sso login", "log in"))
+    except Exception:
+        return False
+
+
+def _wait_for_messages_or_settle(page: Page, timeout_ms: int = 6000) -> None:
+    """Wait for at least one message element to appear, or settle briefly."""
+    try:
+        page.wait_for_selector(SELECTOR_MESSAGE_ITEM, timeout=timeout_ms)
+        page.wait_for_timeout(400)
+    except PlaywrightError:
+        page.wait_for_timeout(500)
+
+
+def _safe_page_title(page: Page) -> str:
+    try:
+        return (page.title() or "").strip()
+    except Exception:
+        return ""
+
+
 def _enrich_message_from_detail(context: BrowserContext, msg: Message) -> None:
     """
     Open the individual notice page (msg.link) to retrieve full body HTML and
@@ -642,50 +669,126 @@ def _restore_session() -> None:
         sys.exit(1)
 
 
-def _run_single_cycle(context: BrowserContext, conn: sqlite3.Connection) -> bool:
+def _load_portal_messages(page: Page) -> tuple[list[Message], int, bool]:
+    """
+    Navigate to PORTAL_URL, handle slow renders or silent SSO re-auth,
+    and return (messages, http_status, session_expired).
+    """
+    auth_url = "https://campus.placements.iitb.ac.in/blog/placement/authplacement/"
+    resp = page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60_000)
+    http_status = resp.status if resp else 0
+    _wait_for_messages_or_settle(page, timeout_ms=6000)
+
+    messages = _extract_messages(page) if http_status < 400 else []
+    needs_reauth = (
+        _detect_session_expiry(page)
+        or http_status in (401, 403)
+        or (http_status < 400 and not messages and _has_login_form(page))
+    )
+
+    if needs_reauth:
+        logger.info(
+            "Auth/redirect detected (URL=%s, HTTP=%s). Attempting silent SSO re-authentication...",
+            page.url,
+            http_status,
+        )
+        auth_resp = page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
+        http_status = auth_resp.status if auth_resp else http_status
+        _wait_for_messages_or_settle(page, timeout_ms=5000)
+        if not _detect_session_expiry(page) and page.url.rstrip("/") != PORTAL_URL.rstrip("/"):
+            resp2 = page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60_000)
+            http_status = resp2.status if resp2 else http_status
+            _wait_for_messages_or_settle(page, timeout_ms=5000)
+        logger.info("After silent re-auth attempt, URL is: %s (HTTP=%s)", page.url, http_status)
+        messages = _extract_messages(page) if http_status < 400 else []
+
+    if _detect_session_expiry(page) or http_status in (401, 403) or (http_status < 400 and not messages and _has_login_form(page)):
+        return [], http_status, True
+
+    # If HTTP looks OK but 0 messages appeared, retry once (reload) before treating as empty
+    if http_status < 400 and not messages:
+        logger.warning("0 messages on initial load (URL=%s, HTTP=%s); retrying page load once...", page.url, http_status)
+        page.wait_for_timeout(2000)
+        resp_retry = page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60_000)
+        http_status = resp_retry.status if resp_retry else http_status
+        _wait_for_messages_or_settle(page, timeout_ms=6000)
+        if _detect_session_expiry(page) or http_status in (401, 403):
+            return [], http_status, True
+        messages = _extract_messages(page) if http_status < 400 else []
+
+    return messages, http_status, False
+
+
+def _run_single_cycle(
+    context: BrowserContext,
+    conn: sqlite3.Connection,
+    health_state: dict[str, int] | None = None,
+    confirm_threshold: int = 1,
+) -> bool:
     """
     Run one poll-extract-notify cycle.
-    Returns True if polling may continue, or False on a fatal alert condition
-    (session expired or structure change) so the runner doesn't spam alerts.
+    Returns True if polling may continue, or False on a confirmed fatal alert
+    condition so the runner stops without spamming repeated alerts.
     """
+    if health_state is None:
+        health_state = {"zero_streak": 0, "session_streak": 0}
+
     page = context.new_page()
     try:
         logger.info("Navigating to %s", PORTAL_URL)
-        page.goto(PORTAL_URL, wait_until="domcontentloaded", timeout=60_000)
-        page.wait_for_timeout(3000)
+        messages, http_status, session_expired = _load_portal_messages(page)
 
-        # If redirected away or session cookie expired, attempt seamless SSO re-authentication
-        if _detect_session_expiry(page):
-            logger.info("Session redirected to %s. Attempting silent SSO re-authentication...", page.url)
-            auth_url = "https://campus.placements.iitb.ac.in/blog/placement/authplacement/"
-            page.goto(auth_url, wait_until="domcontentloaded", timeout=60_000)
-            page.wait_for_timeout(4000)
-            logger.info("After silent re-auth attempt, URL is: %s", page.url)
-
-        # Check again if session is truly expired (e.g., SSO credentials themselves expired)
-        if _detect_session_expiry(page):
-            logger.error("Session expired! URL: %s", page.url)
-            _notify_alert(
-                "Session expired -- the watcher was redirected to the login page.\n"
-                "Re-run login_once.py on your laptop, then update the STATE_JSON_B64 GitHub secret."
+        if session_expired:
+            health_state["session_streak"] += 1
+            title = _safe_page_title(page)
+            logger.error(
+                "Session expired! (streak=%d/%d, HTTP=%s, URL=%s, title=%r)",
+                health_state["session_streak"], confirm_threshold, http_status, page.url, title,
             )
             _ping_healthcheck_fail()
+            if health_state["session_streak"] < confirm_threshold:
+                return True
+            _notify_alert(
+                f"Session expired -- the watcher was redirected to the login page.\n"
+                f"HTTP: {http_status} | URL: {page.url} | Title: {title or 'N/A'}\n"
+                "Re-run login_once.py on your laptop, then update the STATE_JSON_B64 GitHub secret."
+            )
             return False
 
-        # Extract
-        messages = _extract_messages(page)
+        # Transient server/rate-limit errors (429, 500, 502, 503, 504, etc.)
+        if http_status >= 400:
+            logger.warning(
+                "Transient portal HTTP %s on %s (title=%r); skipping alert and retrying next cycle.",
+                http_status, page.url, _safe_page_title(page),
+            )
+            _ping_healthcheck_fail()
+            return True
+
         logger.info("Extracted %d message(s).", len(messages))
 
         # Structure change
         prev_count = _seen_count(conn)
         if len(messages) == 0 and prev_count > 0:
-            logger.error("Page structure change: 0 found, DB has %d.", prev_count)
-            _notify_alert(
-                f"Page structure change: found 0 messages but DB has {prev_count}.\n"
-                "Check CSS selectors in watch_gha.py."
+            health_state["zero_streak"] += 1
+            title = _safe_page_title(page)
+            logger.warning(
+                "0 messages found with DB=%d (streak=%d/%d, HTTP=%s, URL=%s, title=%r).",
+                prev_count, health_state["zero_streak"], confirm_threshold, http_status, page.url, title,
             )
             _ping_healthcheck_fail()
+            if health_state["zero_streak"] < confirm_threshold:
+                return True
+            _notify_alert(
+                f"Page structure change: found 0 messages across {confirm_threshold} check(s), "
+                f"but DB has {prev_count}.\n"
+                f"HTTP: {http_status} | URL: {page.url} | Title: {title or 'N/A'}\n"
+                "Check CSS selectors in watch_gha.py."
+            )
             return False
+
+        # Valid page extraction — reset failure streaks
+        health_state["zero_streak"] = 0
+        health_state["session_streak"] = 0
 
         # First run seed
         if _is_first_run(conn):
@@ -740,11 +843,15 @@ def main() -> None:
         context = browser.new_context(storage_state=str(STATE_FILE))
         try:
             deadline = time.monotonic() + LOOP_DURATION if LOOP_DURATION > 0 else 0.0
+            confirm_threshold = 2 if LOOP_DURATION > 0 else 1
+            health_state = {"zero_streak": 0, "session_streak": 0}
             cycle = 0
             while True:
                 cycle += 1
                 logger.info("--- Cycle %d ---", cycle)
-                should_continue = _run_single_cycle(context, conn)
+                should_continue = _run_single_cycle(
+                    context, conn, health_state=health_state, confirm_threshold=confirm_threshold
+                )
                 if not should_continue or LOOP_DURATION <= 0:
                     break
                 remaining = deadline - time.monotonic()
